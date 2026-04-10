@@ -3,6 +3,8 @@ const togglBaseUrl = 'https://api.track.toggl.com/api/v9'
 
 let websocket = null
 let currentButtons = new Map()
+let activeTimers = new Map()
+let displayIntervalId = null
 let polling = false
 
 function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, inInfo) {
@@ -36,8 +38,11 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, in
         !payload.isInMultiAction && removeButton(context)
         break
       case 'didReceiveSettings': // anything could have changed, pull it, add it, and refresh.
-        !payload.isInMultiAction && removeButton(context) && payload.settings.apiToken && addButton(context, payload.settings)
-        !payload.isInMultiAction && refreshButtons()
+        if (!payload.isInMultiAction) {
+          removeButton(context)
+          if (payload.settings.apiToken) addButton(context, payload.settings)
+          refreshButtons()
+        }
         break
     }
   }
@@ -45,7 +50,20 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, in
 
 
 function removeButton(context) {
-  return currentButtons.delete(context)
+  const settings = currentButtons.get(context)
+  const deleted = currentButtons.delete(context)
+
+  // Clean up activeTimers if no remaining buttons use this token
+  if (deleted && settings?.apiToken) {
+    const tokenStillUsed = [...currentButtons.values()].some(
+      (s) => s.apiToken === settings.apiToken
+    )
+    if (!tokenStillUsed) {
+      activeTimers.delete(settings.apiToken)
+    }
+  }
+
+  return deleted
 }
 
 function addButton(context, settings) {
@@ -58,14 +76,16 @@ async function initPolling() {
   if (polling) return
 
   polling = true
+  startDisplayTimer()
 
   while (currentButtons.size > 0) { // eslint-disable-line no-unmodified-loop-condition
     refreshButtons()
 
-    //nothing special about 5s, just a random choice
-    await new Promise(r => setTimeout(r, 5000));
+    // 300s (5 min) keeps us well within Toggl's 30 req/hr user-specific limit
+    await new Promise(r => setTimeout(r, 300000));
   }
 
+  stopDisplayTimer()
   polling = false
 }
 
@@ -76,27 +96,42 @@ function refreshButtons() {
 
   tokens.forEach(apiToken => {
 
-    //Get the current entry for this token
+    //Get the current entry for this token and cache it
     getCurrentEntry(apiToken).then(entryData => {
-
-      //Loop over all the buttons and update as appropriate
-      currentButtons.forEach((settings, context) => {
-        if (apiToken != settings.apiToken) //not one of "our" buttons
-          return //We're in a forEach, this is effectively a 'continue'
-
-        if (entryData //Does button match the active timer?
-            && entryData.wid == settings.workspaceId
-            && entryData.pid == settings.projectId
-            && entryData.description == settings.activity) {
-          setState(context, 0)
-          setTitle(context, `${formatElapsed(entryData.start)}\n\n\n${settings.label}`)
-        } else { //if not, make sure it's 'off'
-          setState(context, 1)
-          setTitle(context, settings.label)
-        }
-      })
+      activeTimers.set(apiToken, entryData || null)
+      updateButtonDisplay()
     })
   })
+}
+
+// Updates all button displays from the activeTimers cache. Zero API calls.
+function updateButtonDisplay() {
+  currentButtons.forEach((settings, context) => {
+    const entryData = activeTimers.get(settings.apiToken)
+
+    if (entryData
+        && entryData.wid == settings.workspaceId
+        && entryData.pid == settings.projectId
+        && entryData.description == settings.activity) {
+      setState(context, 0)
+      setTitle(context, `${formatElapsed(entryData.start)}\n\n\n${settings.label}`)
+    } else {
+      setState(context, 1)
+      setTitle(context, settings.label)
+    }
+  })
+}
+
+function startDisplayTimer() {
+  if (displayIntervalId != null) return
+  displayIntervalId = setInterval(updateButtonDisplay, 1000)
+}
+
+function stopDisplayTimer() {
+  if (displayIntervalId != null) {
+    clearInterval(displayIntervalId)
+    displayIntervalId = null
+  }
 }
 
 function formatElapsed(startFromToggl)
@@ -123,25 +158,39 @@ function leadingZero(val)
 async function toggle(context, settings) {
   const { apiToken, activity, projectId, workspaceId, billableToggle } = settings
 
-  getCurrentEntry(apiToken).then(entryData => {
-    if (!entryData) {
-      //Not running? Start a new one
-      startEntry(apiToken, activity, workspaceId, projectId, billableToggle).then(v=>refreshButtons())
-    } else if (entryData.wid == workspaceId && entryData.pid == projectId && entryData.description == activity) {
-      //The one running is "this one" -- toggle to stop
-      stopEntry(apiToken, entryData.id, workspaceId).then(v=>refreshButtons())
-    } else {
-      //Just start the new one, old one will stop, it's toggl.
-      startEntry(apiToken, activity, workspaceId, projectId, billableToggle).then(v=>refreshButtons())
-    }
-  })
+  // Read from cache; fall back to live API on cold start (undefined = never polled)
+  const cached = activeTimers.get(apiToken)
+  const entryData = cached === undefined
+    ? await getCurrentEntry(apiToken)
+    : cached
+
+  if (!entryData) {
+    //Not running? Start a new one
+    const newEntry = await startEntry(apiToken, activity, workspaceId, projectId, billableToggle)
+    if (!newEntry) return // API error — leave state unchanged
+    activeTimers.set(apiToken, newEntry)
+    updateButtonDisplay()
+  } else if (entryData.wid == workspaceId && entryData.pid == projectId && entryData.description == activity) {
+    //The one running is "this one" -- toggle to stop
+    const stopped = await stopEntry(apiToken, entryData.id, workspaceId)
+    if (!stopped) return // API error — leave state unchanged
+    activeTimers.set(apiToken, null)
+    updateButtonDisplay()
+  } else {
+    //Just start the new one, old one will stop, it's toggl.
+    const newEntry = await startEntry(apiToken, activity, workspaceId, projectId, billableToggle)
+    if (!newEntry) return // API error — leave state unchanged
+    activeTimers.set(apiToken, newEntry)
+    // Refresh all buttons so the old timer's button flips OFF
+    refreshButtons()
+  }
 }
 
 // Toggl API Helpers
 
-function startEntry(apiToken = isRequired(), activity = 'Time Entry created by Toggl for Stream Deck', workspaceId = 0, projectId = 0, billableToggle = false) {
+async function startEntry(apiToken = isRequired(), activity = 'Time Entry created by Toggl for Stream Deck', workspaceId = 0, projectId = 0, billableToggle = false) {
   const date = new Date();
-  return fetch(
+  const response = await fetch(
     `${togglBaseUrl}/workspaces/${workspaceId}/time_entries`, {
     method: 'POST',
     headers: {
@@ -158,16 +207,20 @@ function startEntry(apiToken = isRequired(), activity = 'Time Entry created by T
       duration: -1
     })
   })
+  if (!response.ok) return null
+  return await response.json()
 }
 
-function stopEntry(apiToken = isRequired(), entryId = isRequired(), workspaceId = 0) {
-  return fetch(
+async function stopEntry(apiToken = isRequired(), entryId = isRequired(), workspaceId = 0) {
+  const response = await fetch(
     `${togglBaseUrl}/workspaces/${workspaceId}/time_entries/${entryId}/stop`, {
     method: 'PATCH',
     headers: {
       Authorization: `Basic ${btoa(`${apiToken}:api_token`)}`
     }
   })
+  if (!response.ok) return null
+  return await response.json()
 }
 
 async function getCurrentEntry(apiToken = isRequired()) {
